@@ -13,13 +13,13 @@ const char* SSID = "";
 const char* PASSWORD = "";
 const char* SERVER_URL = ""; 
 
-const uint16_t kIrLed = 12; 
-const uint16_t kRecvPin = 14;
-const uint16_t kCaptureBufferSize = 2048;
-const uint8_t kTimeout = 50;
+const uint16_t IrLed = 4; 
+const uint16_t RecvPin = 2;
+const uint16_t CaptureBufferSize = 2048;
+const uint8_t Timeout = 50;
 
-IRsend irsend(kIrLed);
-IRrecv irrecv(kRecvPin, kCaptureBufferSize, kTimeout, true);
+IRsend irsend(IrLed);
+IRrecv irrecv(RecvPin, CaptureBufferSize, Timeout, true);
 decode_results results;
 ESP8266WebServer server(80);
 WiFiClient client;
@@ -40,7 +40,7 @@ String targetKeyName = "";
 
 void connectToWiFi();
 bool authenticateDevice();
-void sendCodeToDjango(String protocol, String valueStr, uint16_t bits);
+void sendCodeToDjango(JsonDocument &doc);
 void handleEmit();
 void handleLearn();
 void handleRoot();
@@ -80,20 +80,40 @@ void loop() {
                     results.bits, 
                     results.overflow ? "SIM" : "NAO");
 
-      if (results.decode_type != UNKNOWN && !results.overflow) {
-        if (results.bits > 10) {
-            String val = uint64ToString(results.value);
-            Serial.printf("Valor Hex: %s\n", resultToHexidecimal(&results).c_str());
-            Serial.printf("Valor Dec: %s\n", val.c_str());
-            
-            sendCodeToDjango(typeToString(results.decode_type), val, results.bits);
-            learningMode = false;
+      if (!results.overflow) {
+        JsonDocument doc;
+
+        doc["remote_id"] = targetRemoteId;
+        doc["btn_name"] = targetBtnName;
+        doc["key_name"] = targetKeyName;
+        doc["protocol"] = typeToString(results.decode_type);
+
+        if (results.decode_type != UNKNOWN && results.bits <= 64) {
+          String val = uint64ToString(results.value);
+          Serial.printf("Valor HEX: %s\n", resultToHexidecimal(&results).c_str());
+          Serial.printf("Valor DEC: %s\n", val.c_str());
+
+          doc["type"] = "simple";
+          doc["value"] = val;
+          doc["bits"] = results.bits;
+
         } else {
-            Serial.println("Sinal muito curto (ruido), ignorando.");
+          Serial.println("Salvando como RAW");
+
+          doc["type"] = "raw";
+
+          JsonArray raw = doc["raw"].to<JsonArray>();
+          for (uint16_t i = 1; i < results.rawlen; i++) {
+            raw.add(results.rawbuf[i] * kRawTick); 
+          }
         }
-      } else if (results.overflow) {
-          Serial.println("Buffer estourou! Sinal muito longo para o buffer atual.");
+
+        sendCodeToDjango(doc);
+        learningMode = false;
+      } else {
+        Serial.println("Buffer estourou!");
       }
+
       irrecv.resume();
     }
   }
@@ -109,19 +129,14 @@ void connectToWiFi() {
     Serial.print(".");
   }
 
-  if (WiFi.status() == WL_CONNECTED) {
-    Serial.println("\nConectado! IP: " + WiFi.localIP().toString());
-  } else {
-    Serial.println("\nFalha na conexao WiFi!");
-  }
+  Serial.println("\nConectado! IP: " + WiFi.localIP().toString());
 }
 
 bool authenticateDevice() {
   String path = String(SERVER_URL) + "/api/authenticate/";
-  String macAddress = WiFi.macAddress();
   
   JsonDocument doc;
-  doc["macAddress"] = macAddress;
+  doc["macAddress"] = WiFi.macAddress();
   doc["deviceIp"] = WiFi.localIP().toString();
 
   String serializedData;
@@ -133,30 +148,18 @@ bool authenticateDevice() {
     
     if (httpResponseCode == HTTP_CODE_OK) {
       String payload = http.getString();
-      doc.clear();
-      DeserializationError error = deserializeJson(doc, payload);
-      
-      if (error) {
-        Serial.println("Erro ao desserializar JSON de autenticacao");
-        http.end();
-        return false;
-      }
-      
+      deserializeJson(doc, payload);
+
       deviceConfig.deviceId = doc["id"].as<String>();
       deviceConfig.deviceName = doc["deviceName"].as<String>();
       deviceConfig.apiToken = doc["api_token"].as<String>();
       deviceConfig.isAuthenticated = true;
-      
+
       Serial.println("Autenticado com sucesso!");
-      Serial.println("Device: " + deviceConfig.deviceName);
-      
       http.end();
       return true;
-    } else {
-      Serial.println("Falha ao autenticar. Codigo: " + String(httpResponseCode));
-      http.end();
-      return false;
     }
+    http.end();
   }
   return false;
 }
@@ -170,33 +173,42 @@ void handleEmit() {
     server.send(403, "application/json", "{\"error\":\"Device not authenticated\"}"); 
     return; 
   }
-  
-  if (server.method() != HTTP_POST) { 
-    server.send(405, "text/plain", "Method Not Allowed"); 
-    return; 
-  }
 
   String body = server.arg("plain");
   JsonDocument doc;
   deserializeJson(doc, body);
 
+  String typeField = doc["type"] | "simple";
   String protocolStr = doc["protocol"];
-  String valueStr = doc["value"];
-  uint16_t bits = doc["bits"];
-  
-  Serial.printf("EMITIR: %s, Valor: %s, Bits: %d\n", protocolStr.c_str(), valueStr.c_str(), bits);
 
-  uint64_t value = strtoull(valueStr.c_str(), NULL, 10);
-  decode_type_t type = strToDecodeType(protocolStr.c_str());
-  
-  irsend.send(type, value, bits);
-  delay(50);
+  Serial.println("Recebido comando IR");
 
-  server.send(200, "application/json", "{\"status\":\"sent\", \"target\":\"" + protocolStr + "\"}");
+  if (typeField == "simple") {
+    uint64_t value = strtoull(doc["value"], NULL, 10);
+    uint16_t bits = doc["bits"];
+    decode_type_t type = strToDecodeType(protocolStr.c_str());
+
+    irsend.send(type, value, bits);
+  } 
+  else if (typeField == "raw") {
+    JsonArray arr = doc["raw"];
+    uint16_t rawData[arr.size()];
+
+    for (int i = 0; i<arr.size(); i++) {
+      rawData[i] = arr[i];
+    }
+
+    irsend.sendRaw(rawData, arr.size(), 38);
+  }
+
+  server.send(200, "application/json", "{\"status\":\"sent\"}");
 }
 
 void handleLearn() {
-  if (!deviceConfig.isAuthenticated) { server.send(403, "text/plain", "Auth Error"); return; }
+  if (!deviceConfig.isAuthenticated) { 
+    server.send(403, "text/plain", "Auth Error"); 
+    return; 
+  }
 
   targetRemoteId = server.arg("remote_id").toInt();
   targetBtnName = server.arg("btn_name");
@@ -204,38 +216,30 @@ void handleLearn() {
   
   learningMode = true;
   irrecv.resume(); 
-  Serial.println("Modo Aprendizado ATIVADO via requisicao Web");
+
+  Serial.println("Modo Aprendizado ATIVADO");
   server.send(200, "application/json", "{\"status\":\"listening_mode_active\"}");
 }
 
-void sendCodeToDjango(String protocol, String valueStr, uint16_t bits) {
+void sendCodeToDjango(JsonDocument &doc) {
   String path = String(SERVER_URL) + "/remote/api/callback/save/";
-  
-  JsonDocument doc;
-  doc["remote_id"] = targetRemoteId;
-  doc["btn_name"] = targetBtnName;
-  doc["key_name"] = targetKeyName;
-  doc["protocol"] = protocol;
-  doc["value"] = valueStr;
-  doc["bits"] = bits;
 
   String payload;
   serializeJson(doc, payload);
 
-  Serial.println("Enviando para Django: " + payload);
+  Serial.println("Enviando: " + payload);
 
   if (http.begin(client, path)) {
     http.addHeader("Content-Type", "application/json");
-    http.addHeader("Authorization", "Token " + deviceConfig.apiToken); 
+    http.addHeader("Authorization", "Token " + deviceConfig.apiToken);
 
     int httpCode = http.POST(payload);
-    Serial.printf("Resposta Django: %d\n", httpCode);
+    Serial.printf("Resposta: %d\n", httpCode);
+
     if (httpCode > 0) {
-        String response = http.getString();
-        Serial.println("Body Django: " + response);
+      Serial.println(http.getString());
     }
+
     http.end();
-  } else {
-    Serial.println("Falha na conexao com Django");
   }
 }
